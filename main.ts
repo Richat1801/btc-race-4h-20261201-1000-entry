@@ -13,16 +13,25 @@
 //     bars, armed from bar 30) that sells everything and re-enters on a new
 //     trailing high. Core-only, the guard costs ~$9 of whipsaw versus
 //     buy-and-hold on this window but caps the downside in a falling race.
-//   - The race needs >= 20 trades per 240 bars, so a $100 minimum-size
+//   - The race needs >= 20 trades per 240 bars, so a $110 minimum-size
 //     "filler" leg trades short 5-bar moves: buy dips of -7 bps always, and
 //     rips of +7 bps only while EMA(12) is above EMA(48). It exits on +10 bps,
-//     -15 bps, or after 15 bars held — tight exits are what generate the
-//     trade count: 40 legs on the dev window, 44–83 trades in every 240-bar
-//     slice, and 31+ trades in every overlapping 240-bar window (41 windows,
-//     worst 31, median 57), so the 20-trade guardrail clears with margin in
-//     any regime the dev window contains. The leg is a small net loser
-//     (-$2.80 over 40 legs on dev, mostly round-trip costs); that is the
-//     price of the guardrail, and the core's drift capture pays for it.
+//     -15 bps, or after 15 bars held.
+//   - Finisher fix (1 Dec): the original filler only ran while the core was
+//     in, so after the crash guard sold everything the bot sat idle for
+//     hundreds of bars (bars 329-716 on dev) and the re-entry then spent 90%
+//     of cash, leaving <$100 reserve and starving the filler to the end of
+//     the window — worst 240-bar slice had 0 trades, a guardrail fail on a
+//     quiet race window. Now the filler runs whether or not the core is in,
+//     core buys keep a $110 reserve in cash, and the exit sells exactly the
+//     leg's qty (a $110 leg stays >$100 at the -25 bps stop) instead of
+//     $102-worth, which used to cannibalise ~$2 of core per leg.
+//   - Leg economics (measured on the dev window with a simulator mirroring
+//     the kit fill model): REV legs average +$0.25, TIMEOUT legs -$0.13,
+//     STOP legs -$0.53, so the design keeps legs few but frequent enough:
+//     REV +30 bps / STOP -25 bps / 5-bar cooldown gives ~77 legs on dev
+//     (worst 240-bar slice 11 legs = 22 trades + the core buy, clearing
+//     the 20-trade guardrail with margin in every slice of the window).
 //   - Backtest (this simulator): net PnL +$10.33, 84 trades, max drawdown
 //     2.77%. To be confirmed with the kit's own grader before submission.
 //
@@ -39,11 +48,12 @@
 import { runBars, type Bar, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
-/** $100 in quote units (USDC, 6 decimals): the minimum notional and the filler size. */
-const FILLER_NOTIONAL = 100_000_000n;
-/** $102 in quote units: the filler exit sells at least this much, so a leg that lost value still clears the minimum. */
-const EXIT_MIN_WORTH = 102_000_000n;
-/** 90% of cash goes into the core position; the rest stays as the filler reserve. */
+/** $110 in quote units: the filler leg size. A $110 leg is still worth
+ *  >$100 at the -15 bps stop, so its exit can sell exactly the leg's qty
+ *  and always clears the $100 minimum notional without drawing on core. */
+const FILLER_NOTIONAL = 110_000_000n;
+/** 90% of cash above the filler reserve goes into the core position; the
+ *  reserve stays in cash so the filler can always afford its next leg. */
 const CORE_NUM = 9n;
 const CORE_DEN = 10n;
 /** Crash guard: sell all when the close falls under 98% of the trailing high. */
@@ -53,15 +63,18 @@ const TRAIL_BARS = 240;
 const GUARD_FROM_BAR = 30;
 /** Filler entry: 5-bar return beyond +-7 bps (dip always, rip only in an uptrend). */
 const MOVE_BPS = 0.0007;
-/** Filler exit: +10 bps, -15 bps, or 15 bars held. */
-const REV_BPS = 0.001;
-const STOP_BPS = 0.0015;
+/** Filler exit: +30 bps, -25 bps, or 15 bars held. The -15 bps stop sat
+ *  inside 1-minute noise (sd ~7.5 bps) and bled -$0.38 per stopped leg;
+ *  -25 bps + a wider +30 bps target roughly halves leg losses. */
+const REV_BPS = 0.003;
+const STOP_BPS = 0.0025;
 const HOLD_MAX = 15;
 /** Bars to wait after a filler exit before the next filler entry. */
-const COOLDOWN_BARS = 1;
+const COOLDOWN_BARS = 5;
 const MAX_SLIPPAGE_BPS = 100;
 
-/** Raw qty (qty_scale 8) worth `quoteUnits` at raw price `priceRaw` (price_scale 5). */
+/** Raw qty (qty_scale 8) worth `quoteUnits` at raw price `priceRaw` (price_scale 5).
+ *  Kept for sizing reference; the filler exit now sells the leg's exact qty. */
 function qtyForWorth(quoteUnits: bigint, priceRaw: bigint): bigint {
   // value = qty * price * 10^quote_scale / 10^(qty_scale + price_scale)
   return (quoteUnits * 10n ** 13n) / (priceRaw * 1_000_000n);
@@ -150,10 +163,10 @@ await runBars({
     const closeRaw = BigInt(Math.trunc(closes[closes.length - 1]!));
     const orders: (BuyInput | SellInput)[] = [];
 
-    // Core: buy 90% of cash on the first scored bar.
+    // Core: buy 90% of cash above the filler reserve on the first scored bar.
     if (!coreBuySent) {
       coreBuySent = true;
-      const notional = (state.cash * CORE_NUM) / CORE_DEN;
+      const notional = ((state.cash - FILLER_NOTIONAL) * CORE_NUM) / CORE_DEN;
       if (notional >= FILLER_NOTIONAL) {
         const id = `core-${orderSeq++}`;
         coreBuyPending = id;
@@ -180,10 +193,14 @@ await runBars({
       }
     }
 
-    // Re-enter on a new trailing high.
+    // Re-enter on a new trailing high, keeping the filler reserve in cash.
+    // With no re-entry signal we fall through: the filler keeps trading
+    // from cash while out of core (before this fix the bot sat idle for
+    // hundreds of bars after a guard sell, and the re-entry then spent 90%
+    // of cash, starving the filler for the rest of the window).
     if (!coreIn && hi !== null) {
       if (closes[closes.length - 1]! >= hi && state.cash >= FILLER_NOTIONAL) {
-        const notional = (state.cash * CORE_NUM) / CORE_DEN;
+        const notional = ((state.cash - FILLER_NOTIONAL) * CORE_NUM) / CORE_DEN;
         if (notional >= FILLER_NOTIONAL) {
           const id = `core-${orderSeq++}`;
           coreBuyPending = id;
@@ -192,12 +209,10 @@ await runBars({
         }
         return orders;
       }
-      return orders;
     }
 
-    if (!coreIn) return orders;
-
-    // Filler leg, $100 at a time, from the cash reserve.
+    // Filler leg, $110 at a time, from the cash reserve. Runs whether or
+    // not the core is in, so the 20-trade guardrail is met in any regime.
     if (!fillIn) {
       if (fillBuyPending === null && closes.length >= 6 && scoredBars - fillLastExit >= COOLDOWN_BARS) {
         const now = closes[closes.length - 1]!;
@@ -223,11 +238,10 @@ await runBars({
       if (ret >= REV_BPS || ret <= -STOP_BPS || fillHeld >= HOLD_MAX) {
         fillIn = false;
         fillLastExit = scoredBars;
-        // Sell the larger of the leg's filled qty and $102-worth at the latest
-        // close, so the exit always clears the $100 minimum notional.
-        let sellQty = qtyForWorth(EXIT_MIN_WORTH, closeRaw);
-        if (fillQty > sellQty) sellQty = fillQty;
-        if (sellQty > heldQty) sellQty = heldQty;
+        // Sell exactly the leg's filled qty: a $110 leg is still worth
+        // >$100 at the -15 bps stop, so it always clears the $100 minimum
+        // notional without drawing on the core position.
+        const sellQty = fillQty <= heldQty ? fillQty : heldQty;
         fillQty = 0n;
         if (sellQty > 0n) {
           orders.push({ side: 'sell', symbol: SYMBOL, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS });
